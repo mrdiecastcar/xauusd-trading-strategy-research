@@ -34,6 +34,7 @@ Caveats: 32 parameter sets were tried on the first period, the five best trades 
 | `research/strategies.py` | Strategies A–G and baselines |
 | `research/trend.py` | H1 breakout with trailing stop (the selected system) |
 | `research/run1.py` … `run5.py` | Experiments: all strategies, cost stress and placebo, robustness, Monte Carlo, win rate vs reward-to-risk |
+| `research/ea_mirror_test.py` | Python port of the EA's decision logic, compared with the research backtest (181 of 182 trades identical on 2019–2023) |
 | `research/fetch_data.py` | Downloads the public 1-minute data and builds `data/m1.pkl` |
 
 ## Reproduce

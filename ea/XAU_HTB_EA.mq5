@@ -60,6 +60,10 @@ string   g_pfx;                      // global-variable prefix
 datetime g_newsTimes[];              // tester news list
 bool     g_newsLoaded     = false;
 double   g_pendingIntended = 0.0;
+bool     g_started        = false;   // start-up snapshot done
+string   g_status         = "starting";
+double   g_hh = 0, g_ll = 0, g_atr = 0, g_close1 = 0;
+datetime g_panelTime      = 0;
 
 //+------------------------------------------------------------------+
 //| helpers: logging and global variables                            |
@@ -318,15 +322,22 @@ double CalcLots(const int dir, const double price, const double R, double &riskM
 //+------------------------------------------------------------------+
 //| signal evaluation on a newly opened H1 bar                       |
 //+------------------------------------------------------------------+
-void EvaluateSignal(const datetime barTime)
+// arm=false: compute and log the current state only (used once at start-up); no order is armed
+void EvaluateSignal(const datetime barTime, const bool arm = true)
   {
    g_sigDir = 0; g_attempts = 0;
    MqlRates r[];
    ArraySetAsSeries(r, false);
    int got = CopyRates(_Symbol, PERIOD_H1, 0, BARS_NEEDED, r);
-   if(got < MIN_HISTORY) { Log(2, "Not enough history: " + IntegerToString(got)); return; }
+   if(got < MIN_HISTORY)
+     {
+      g_status = "waiting for H1 history (" + IntegerToString(got) + "/" + IntegerToString(MIN_HISTORY) + " bars)";
+      g_lastBar = 0;   // retry on the next tick instead of waiting for the next bar
+      Log(2, "Not enough history: " + IntegerToString(got));
+      return;
+     }
    int last = got - 2;          // bar 1 = last closed bar (index got-1 is the forming bar)
-   if(!RecentDataOK(r, last)) { Log(2, "Blocked: data gap in recent bars"); return; }
+   if(!RecentDataOK(r, last)) { g_status = "blocked: data gap in recent bars"; Log(2, "Blocked: data gap in recent bars"); return; }
 
    double hh = -DBL_MAX, ll = DBL_MAX;
    for(int i = last - InpChannelBars; i <= last - 1; i++)
@@ -353,13 +364,19 @@ void EvaluateSignal(const datetime barTime)
       else if(InpADXMin > 0 && WilderADX(r, last, 14) < InpADXMin) why = "ADX gate";
       else if(InpUseEMATrend && ((dir > 0 && !(EMAat(r, last, 50) > EMAat(r, last, 200))) ||
                                  (dir < 0 && !(EMAat(r, last, 50) < EMAat(r, last, 200))))) why = "EMA trend";
+      else if(r[last].time <= (datetime)(long)GVGet("last_exit_bar", 0.0)) why = "exit-bar cooldown";   // signal bar must close after the exit bar (as in the research)
       else if(R > InpMaxRiskUSD) why = "risk distance too large";
       else if(!RiskGatesPass(why)) { }
-      if(why == "")
+      if(why == "" && arm)
         {
          g_sigDir = dir; g_sigBar = barTime; g_sigR = R;
         }
      }
+   g_hh = hh; g_ll = ll; g_atr = atr; g_close1 = close1;
+   g_status = (dir == 0) ? "waiting for breakout"
+              : (why != "" ? "breakout " + string(dir > 0 ? "BUY" : "SELL") + " blocked: " + why
+                           : (arm ? "SIGNAL " + string(dir > 0 ? "BUY" : "SELL") + " armed, entering"
+                                  : "breakout present at start; waits for next bar (start-up snapshot)"));
    Log(2, StringFormat("bar=%s close1=%.2f HH=%.2f LL=%.2f ATR=%.2f R=%.2f signal=%s block=%s",
                        TimeToString(barTime), close1, hh, ll, atr, InpTrailATRMult * atr,
                        dir > 0 ? "BUY" : (dir < 0 ? "SELL" : "NONE"), why == "" ? "-" : why));
@@ -549,6 +566,8 @@ void LogClosedTrade(const ulong dealTicket)
    Log(1, StringFormat("EXIT %s price=%.2f result=%.2f (%.2fR price, %.2fR money) bars=%d",
                        dir > 0 ? "BUY" : "SELL", exitPrice, profit, resR, resRmoney, barsHeld));
 
+   GVSet("last_exit_bar", (double)(((long)exitTime / 3600) * 3600));   // open time of the H1 bar in which the exit happened
+
    // consecutive-loss accounting
    double streak = GVGet("loss_streak", 0);
    if(profit < 0) streak += 1; else streak = 0;
@@ -573,6 +592,28 @@ void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest 
    LogClosedTrade(deal);
   }
 
+//--- on-chart status panel (updated at most once per second)
+void UpdatePanel()
+  {
+   datetime now = TimeCurrent();
+   if(now == g_panelTime) return;
+   g_panelTime = now;
+   MqlTick tk; double spr = 0;
+   if(SymbolInfoTick(_Symbol, tk)) spr = tk.ask - tk.bid;
+   string why = "";
+   RiskGatesPass(why);
+   string txt = "XAU-HTB  (H1 channel breakout, " + IntegerToString(InpChannelBars) + " bars, " + DoubleToString(InpTrailATRMult, 1) + "xATR trail)\n";
+   txt += "Status: " + g_status + "\n";
+   if(g_hh > 0)
+      txt += StringFormat("Last closed H1: %.2f   Buy above %.2f   Sell below %.2f   ATR %.2f   stop would be %.2f\n",
+                          g_close1, g_hh, g_ll, g_atr, InpTrailATRMult * g_atr);
+   txt += StringFormat("Spread %.2f (cap %.2f)   Equity %.2f   Risk %.2f%%\n", spr, InpMaxSpreadUSD, AccountInfoDouble(ACCOUNT_EQUITY), InpRiskPercent);
+   txt += "AutoTrading: " + string(TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) ? "ON" : "OFF  (enable the toolbar button)") +
+          "   Account gates: " + (why == "" ? "OK" : why) + "\n";
+   txt += "Next evaluation: when the next H1 bar opens (" + TimeToString(g_lastBar + 3600, TIME_DATE | TIME_MINUTES) + " server time)";
+   Comment(txt);
+  }
+
 //+------------------------------------------------------------------+
 int OnInit()
   {
@@ -581,11 +622,17 @@ int OnInit()
    if(Period() != PERIOD_H1)
      Print("[XAU-HTB] NOTE: attach to any chart; logic always uses H1 bars of ", _Symbol);
    if(!MQLInfoInteger(MQL_TESTER) && !TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
-     { Print("[XAU-HTB] Algo trading is disabled in the terminal"); return INIT_FAILED; }
+      Print("[XAU-HTB] WARNING: AutoTrading is OFF in the terminal toolbar; the EA will run but cannot place orders until you enable it");
    if(InpChannelBars < 10 || InpATRPeriod < 2 || InpTrailATRMult <= 0 || InpRiskPercent <= 0 || InpRiskPercent > 5)
      { Print("[XAU-HTB] Invalid inputs"); return INIT_PARAMETERS_INCORRECT; }
-   if(Bars(_Symbol, PERIOD_H1) < MIN_HISTORY)
-     { Print("[XAU-HTB] Insufficient H1 history (<", MIN_HISTORY, " bars)"); return INIT_FAILED; }
+   // make sure the symbol is in Market Watch and ask the terminal to load H1 history; do not abort if it is still loading
+   SymbolSelect(_Symbol, true);
+   {
+      MqlRates warm[];
+      int w = CopyRates(_Symbol, PERIOD_H1, 0, BARS_NEEDED, warm);
+      if(w < MIN_HISTORY)
+         Print("[XAU-HTB] WARNING: only ", w, " H1 bars available right now; history is still loading. The EA will keep retrying.");
+   }
 
    g_pfx = "XAUHTB_" + IntegerToString((long)InpMagic) + "_" + _Symbol + "_";
    if(MQLInfoInteger(MQL_TESTER)) g_pfx = "TST_" + g_pfx;      // keep tester state separate
@@ -600,7 +647,7 @@ int OnInit()
    if(MQLInfoInteger(MQL_TESTER))
      {
       GlobalVariableDel(GVName("hwm")); GlobalVariableDel(GVName("killed")); GlobalVariableDel(GVName("loss_streak"));
-      GlobalVariableDel(GVName("pause_until"));
+      GlobalVariableDel(GVName("pause_until")); GlobalVariableDel(GVName("last_exit_bar"));
      }
    if(InpResetKill) { GVSet("killed", 0.0); GVSet("hwm", AccountInfoDouble(ACCOUNT_EQUITY)); Print("[XAU-HTB] Kill-switch cleared; set InpResetKill=false"); }
    if(GVGet("hwm", 0.0) <= 0) GVSet("hwm", AccountInfoDouble(ACCOUNT_EQUITY));
@@ -613,6 +660,7 @@ int OnInit()
 
 void OnDeinit(const int reason)
   {
+   Comment("");
    Log(1, "Deinit reason=" + IntegerToString(reason));
   }
 
@@ -624,13 +672,22 @@ void OnTick()
    if(GVGet("killed", 0.0) > 0.5) return;
 
    datetime bt = iTime(_Symbol, PERIOD_H1, 0);
-   if(bt == 0) return;
-   if(bt != g_lastBar)
+   if(bt == 0) { g_status = "waiting for H1 bars"; UpdatePanel(); return; }
+   if(!g_started)
+     {
+      // start-up snapshot: show the live state immediately, never arms an order
+      g_started = true;
+      g_lastBar = bt;
+      if(!HasPos()) EvaluateSignal(bt, false);
+      else g_status = "position open, trailing stop";
+     }
+   else if(bt != g_lastBar)
      {
       g_lastBar = bt;
-      if(HasPos()) { g_sigDir = 0; ManagePosition(); }
-      else         EvaluateSignal(bt);
+      if(HasPos()) { g_sigDir = 0; ManagePosition(); g_status = "position open, trailing stop"; }
+      else         EvaluateSignal(bt, true);
      }
    if(g_sigDir != 0 && !HasPos()) TryEnter();
+   UpdatePanel();
   }
 //+------------------------------------------------------------------+
