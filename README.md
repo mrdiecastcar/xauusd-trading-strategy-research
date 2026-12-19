@@ -35,6 +35,7 @@ Caveats: 32 parameter sets were tried on the first period, the five best trades 
 | `research/trend.py` | H1 breakout with trailing stop (the selected system) |
 | `research/run1.py` … `run5.py` | Experiments: all strategies, cost stress and placebo, robustness, Monte Carlo, win rate vs reward-to-risk |
 | `research/ea_mirror_test.py` | Python port of the EA's decision logic, compared with the research backtest (181 of 182 trades identical on 2019–2023) |
+| `research/highwin_test.py` | Test of the high-win-rate family (RSI2, Bollinger dip, pullback, breakout; 65–85% win rate, wide stop / small target) against random entries: none positive in all three periods |
 | `research/fetch_data.py` | Downloads the public 1-minute data and builds `data/m1.pkl` |
 
 ## Reproduce
